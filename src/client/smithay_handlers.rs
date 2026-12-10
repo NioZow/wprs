@@ -184,24 +184,31 @@ impl CompositorHandler for WprsClientState {
         }
     }
 
+    #[instrument(skip(self, _conn, _qh, _output), level = "debug")]
     fn surface_enter(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         _output: &WlOutput,
     ) {
-        // handled by scale_factor_changed/transform_changed, which only process when the scaling actually changes.
+        // scale_factor_changed/transform_changed only fire when the
+        // effective scale/transform actually changes, which misses the case
+        // where a surface moves between two outputs with the same scale and
+        // transform. Report the output set unconditionally here so wprsd's
+        // view of which outputs a surface is on doesn't go stale.
+        self.send_surface_outputs(surface);
     }
 
+    #[instrument(skip(self, _conn, _qh, _output), level = "debug")]
     fn surface_leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         _output: &WlOutput,
     ) {
-        // handled by scale_factor_changed/transform_changed, which only process when the scaling actually changes.
+        self.send_surface_outputs(surface);
     }
 }
 
