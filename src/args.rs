@@ -202,7 +202,7 @@ pub fn stderr_log_level() -> impl Parser<Option<SerializableLevel>> {
 }
 
 pub fn file_log_level() -> impl Parser<Option<SerializableLevel>> {
-    bpaf::long("stderr-log-level")
+    bpaf::long("file-log-level")
         .argument::<String>("LEVEL")
         .parse(|s| FromStr::from_str(&s))
         .optional()

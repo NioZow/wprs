@@ -9,14 +9,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /wprs
 COPY . .
-RUN cargo build --bin wprsc --profile release-lto
+# The cargo registry and target/ are cache mounts: they persist between builds
+# (so dependencies aren't re-downloaded or recompiled every time) but are never
+# part of an image layer. Because target/ only exists during this RUN, the
+# binary must be copied out to a regular path for stage 2 to see it.
+# --locked fails the build instead of silently changing Cargo.lock.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/wprs/target \
+    cargo build --locked --bin wprsc --profile release-lto && \
+    cp target/release-lto/wprsc /wprs/wprsc
 
 # Stage 2: minimal runtime image
 FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libxkbcommon0
+        libxkbcommon0 \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /wprs/target/release-lto/wprsc /usr/local/bin/wprsc
+COPY --from=builder /wprs/wprsc /usr/local/bin/wprsc
+
+RUN useradd --system --uid 1000 --no-create-home --shell /usr/sbin/nologin user
+
+USER user
 
 ENTRYPOINT ["/usr/local/bin/wprsc"]

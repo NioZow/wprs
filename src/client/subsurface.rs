@@ -314,7 +314,9 @@ impl RemoteSubSurface {
         self.sync = true;
     }
 
-    pub fn update(subsurface_state: &SubSurfaceState, surface: &mut RemoteSurface) -> Result<()> {
+    /// Applies the position and sync mode from `subsurface_state`. Returns
+    /// whether the subsurface switched from sync to desync mode.
+    pub fn update(subsurface_state: &SubSurfaceState, surface: &mut RemoteSurface) -> Result<bool> {
         let role = &mut surface
             .role
             .as_mut()
@@ -326,7 +328,7 @@ impl RemoteSubSurface {
             .set_position(subsurface_state.location.x, subsurface_state.location.y);
 
         if role.sync == subsurface_state.sync {
-            return Ok(());
+            return Ok(false);
         }
 
         role.sync = subsurface_state.sync;
@@ -337,7 +339,37 @@ impl RemoteSubSurface {
             role.local_subsurface.set_desync();
         }
 
-        Ok(())
+        Ok(!role.sync)
+    }
+
+    /// Commits every subsurface below `surface_id` again, without new state.
+    ///
+    /// The server sends a surface's children before the surface itself, and
+    /// a subsurface's sync mode only arrives with its own commit. So when a
+    /// client sets a subsurface to desync and then commits its child, we
+    /// commit the child locally while the parent is still sync, and the
+    /// compositor caches that state. Not every compositor applies the cache
+    /// when the parent later becomes desync, and we only redraw a surface
+    /// after its frame callback, which never fires for cached state, so the
+    /// child would stay invisible (e.g. Firefox's <select> dropdown items).
+    /// Committing the descendants once the parent is desync makes the
+    /// compositor apply whatever it cached.
+    fn commit_descendants(surface_id: WlSurfaceId, surfaces: &HashMap<WlSurfaceId, RemoteSurface>) {
+        let Some(surface) = surfaces.get(&surface_id) else {
+            return;
+        };
+        for child in surface
+            .z_ordered_children
+            .iter()
+            .filter(|child| child.id != surface_id)
+        {
+            if let Some(child_surface) = surfaces.get(&child.id)
+                && let Some(Role::SubSurface(_)) = &child_surface.role
+            {
+                child_surface.wl_surface().commit();
+                Self::commit_descendants(child.id, surfaces);
+            }
+        }
     }
 
     pub fn apply(
@@ -368,7 +400,9 @@ impl RemoteSubSurface {
         )
         .location(loc!())?;
         let surface = surfaces.get_mut(&surface_id).location(loc!())?;
-        Self::update(subsurface_state, surface).location(loc!())?;
+        if Self::update(subsurface_state, surface).location(loc!())? {
+            Self::commit_descendants(surface_id, surfaces);
+        }
         Ok(())
     }
 }
