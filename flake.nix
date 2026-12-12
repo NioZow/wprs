@@ -16,6 +16,7 @@
       buildInputs = pkgs: with pkgs; [
         libxkbcommon
         wayland
+        zstd
       ];
     in
     {
