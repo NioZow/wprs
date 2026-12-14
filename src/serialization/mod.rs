@@ -474,6 +474,12 @@ where
     Ok((read_thread, write_thread))
 }
 
+/// Drops every message currently queued in `rx`, returning how many were
+/// dropped.
+fn discard_stale_messages<T>(rx: &Receiver<T>) -> usize {
+    rx.try_iter().count()
+}
+
 fn accept_loop<ST, RT>(
     listener: UnixListener,
     read_channel_tx: channel::SyncSender<RecvType<RT>>,
@@ -496,6 +502,17 @@ fn accept_loop<ST, RT>(
                 continue;
             }
             info!("wprs client connected");
+            // Messages queued for the previous client may still be sitting in
+            // the shared write channel (e.g. a surface commit whose RawBuffer
+            // was already consumed by the old connection's write loop). They
+            // must not reach the new client: it would see commits referencing
+            // buffers it never received and requests for surfaces it doesn't
+            // know about. The full state is resent by the server when the new
+            // client sends WprsClientConnect, so dropping them is safe.
+            let discarded = discard_stale_messages(&write_channel_rx);
+            if discarded > 0 {
+                debug!("discarded {discarded} stale messages queued for the previous client");
+            }
             let (read_thread, write_thread) = spawn_rw_loops(
                 scope,
                 stream.try_clone().unwrap(),
@@ -656,5 +673,101 @@ where
 
     pub fn set_other_end_connected(&mut self, state: bool) {
         self.other_end_connected.store(state, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn temp_socket_path(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("wprs-test-{}-{nanos}-{name}.sock", process::id()))
+    }
+
+    /// Incompressible data, so that each message really occupies socket buffer
+    /// space.
+    fn incompressible_buffer(len: usize) -> Arc<CompressedShards> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut compressor = ShardingCompressor::new(NonZeroUsize::new(1).unwrap(), 1).unwrap();
+        Arc::new(compressor.compress(NonZeroUsize::new(1).unwrap(), ArcSlice::new(data)))
+    }
+
+    #[test]
+    fn discard_stale_messages_empties_channel() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for i in 0..5 {
+            tx.send(i).unwrap();
+        }
+        assert_eq!(discard_stale_messages(&rx), 5);
+        assert!(rx.is_empty());
+        assert_eq!(discard_stale_messages(&rx), 0);
+    }
+
+    /// Regression test: messages queued for a client that disconnected must
+    /// not be delivered to the next client. Previously a reattaching wprsc
+    /// would receive e.g. a stale surface commit whose RawBuffer had been
+    /// consumed by the old connection, failing with "Received buffer commit
+    /// with empty data".
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn stale_messages_are_not_delivered_to_next_client() {
+        let path = temp_socket_path("stale");
+        let mut server = Serializer::<Request, Event>::new_server(&path).unwrap();
+
+        // Client 1 connects but never reads past the version, so the server's
+        // write loop eventually blocks on a full socket and further messages
+        // pile up in the shared write channel.
+        let mut client1 = UnixStream::connect(&path).unwrap();
+        client1
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Version::framed_read(&mut client1).unwrap();
+        server.set_other_end_connected(true);
+
+        let buffer = incompressible_buffer(1 << 20);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while server.write_handle.sender.len() < 4 {
+            assert!(Instant::now() < deadline, "write channel never backed up");
+            server.writer().send(SendType::RawBuffer(buffer.clone()));
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Client 1 goes away with messages still queued for it.
+        drop(client1);
+
+        let mut client2 = UnixStream::connect(&path).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Version::framed_read(&mut client2).unwrap();
+
+        // Nothing else must arrive until the server deliberately sends
+        // something to the new client.
+        client2
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        match client2.read(&mut byte) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {},
+            other => panic!("new client received stale data: {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }
