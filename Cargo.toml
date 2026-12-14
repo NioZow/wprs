@@ -46,6 +46,13 @@ smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
 ] }
 smithay-client-toolkit = "0.20"
+# Not used directly: this is a version floor for the backend pulled in by
+# smithay-client-toolkit/wayland-client. Before 0.3.12 the pure-rust client
+# backend had a fixed 4 KiB outgoing buffer, and wprsc died with "Argument list
+# too long (os error 7)" (E2BIG) whenever the compositor stopped reading for a
+# while (e.g. screen locked) and the socket filled up. See
+# tests/wayland_backpressure.rs.
+wayland-backend = "0.3.17"
 static_assertions = "1.1.0"
 sysctl = "0.6.0"
 tracing = "0.1.41"

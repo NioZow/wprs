@@ -2484,6 +2484,7 @@ dependencies = [
  "tracing-tracy",
  "tracy-client",
  "trybuild",
+ "wayland-backend",
  "whoami",
  "x11rb",
  "zstd",
